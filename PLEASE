@@ -1,0 +1,1129 @@
+#!/bin/bash
+set -e
+
+# Create project
+rm -rf Calculator
+mkdir -p Calculator/client
+cd Calculator
+
+# package.json
+cat > package.json << 'JSON'
+{
+  "name": "Calculator",
+  "version": "1.0.0",
+  "description": "Multiplayer Texas Hold'em Poker (Calculator)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "socket.io": "^4.7.1",
+    "cors": "^2.8.5",
+    "bcrypt": "^5.1.1",
+    "jsonwebtoken": "^9.0.2",
+    "sqlite3": "^5.1.6"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}
+JSON
+
+# .gitignore
+cat > .gitignore << 'GIT'
+node_modules/
+users.db
+.env
+GIT
+
+# server.js (full game server)
+cat > server.js << 'JS'
+/**
+ * Calculator - Multiplayer Texas Hold'em Poker
+ * Server.js - Node.js + Express + Socket.IO
+ *
+ * Features:
+ * - Registration / Login (SQLite, bcrypt, JWT)
+ * - Persistent chips
+ * - Timed chip bonus (configurable via env)
+ * - Single shared table ("main"), supports 2-6 players
+ * - AI opponents fill empty seats
+ * - Full hand evaluation (5-card evaluator + best of 7)
+ * - Betting rounds with blinds, raises, all-in, side pots
+ *
+ * Environment variables:
+ * - JWT_SECRET (required in production)
+ * - BONUS_AMOUNT (default 50)
+ * - BONUS_INTERVAL (minutes, default 30)
+ * - MAX_PLAYERS (default 6)
+ * - PORT (provided by host)
+ */
+
+const express = require('express');
+const http = require('http');
+const cors = require('cors');
+const { Server } = require('socket.io');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const sqlite3 = require('sqlite3').verbose();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.static('client'));
+
+const server = http.createServer(app);
+const io = new Server(server);
+
+// config
+const PORT = process.env.PORT || 3000;
+const JWT_SECRET = process.env.JWT_SECRET || 'defaultsecret';
+const BONUS_AMOUNT = parseInt(process.env.BONUS_AMOUNT) || 50;
+const BONUS_INTERVAL_MIN = parseInt(process.env.BONUS_INTERVAL) || 30;
+const BONUS_INTERVAL_MS = BONUS_INTERVAL_MIN * 60 * 1000;
+const MAX_PLAYERS = parseInt(process.env.MAX_PLAYERS) || 6;
+const STARTING_CHIPS = 1000;
+const SMALL_BLIND = 10;
+const BIG_BLIND = 20;
+
+// ---- Database ----
+const db = new sqlite3.Database('./users.db', (err) => {
+  if (err) console.error('DB error:', err);
+  else console.log('Connected to SQLite DB');
+});
+
+db.serialize(() => {
+  db.run(`CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE,
+    password TEXT,
+    chips INTEGER DEFAULT ${STARTING_CHIPS},
+    lastBonus INTEGER
+  )`);
+});
+
+// ---- Auth endpoints ----
+app.post('/register', async (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) return res.status(400).json({ error: 'Missing username/password' });
+  try {
+    const hashed = await bcrypt.hash(password, 10);
+    db.run(`INSERT INTO users (username, password) VALUES (?, ?)`, [username, hashed], function (err) {
+      if (err) {
+        return res.status(400).json({ error: 'Username taken' });
+      } else {
+        return res.json({ success: true });
+      }
+    });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.post('/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) return res.status(400).json({ error: 'Missing username/password' });
+  db.get(`SELECT * FROM users WHERE username = ?`, [username], async (err, user) => {
+    if (err || !user) return res.status(400).json({ error: 'Invalid login' });
+    if (await bcrypt.compare(password, user.password)) {
+      const token = jwt.sign({ id: user.id, username: user.username }, JWT_SECRET);
+      return res.json({ token, username: user.username, chips: user.chips });
+    } else return res.status(400).json({ error: 'Invalid login' });
+  });
+});
+
+// ---- Timed Bonus ----
+setInterval(() => {
+  const now = Date.now();
+  db.all(`SELECT id, lastBonus FROM users`, [], (err, rows) => {
+    if (err) return;
+    rows.forEach(row => {
+      if (!row.lastBonus || now - row.lastBonus >= BONUS_INTERVAL_MS) {
+        db.run(`UPDATE users SET chips = chips + ?, lastBonus = ? WHERE id = ?`, [BONUS_AMOUNT, now, row.id]);
+      }
+    });
+  });
+}, 5 * 60 * 1000); // check every 5 minutes
+
+// ---- Poker game state ----
+const table = {
+  id: 'main',
+  players: [], // array of seats: {socketId (or null for AI), userId (db id), username, chips, seat, hole:[], contributed:0, currentBet:0, folded:false, allIn:false}
+  deck: [],
+  community: [],
+  dealerIndex: 0, // seat index (0..n-1)
+  smallBlindIndex: 0,
+  bigBlindIndex: 0,
+  potArray: [], // side pots computed at showdown
+  currentTurnSeat: null,
+  currentBet: 0,
+  lastRaise: BIG_BLIND,
+  phase: 'waiting', // waiting, preflop, flop, turn, river, showdown
+  roundActivePlayers: 0,
+  minPlayersToStart: 2
+};
+
+// Helpers
+const SUITS = ['s','h','d','c'];
+const RANKS = ['2','3','4','5','6','7','8','9','10','J','Q','K','A'];
+const RANK_VALUE = { '2':2,'3':3,'4':4,'5':5,'6':6,'7':7,'8':8,'9':9,'10':10,'J':11,'Q':12,'K':13,'A':14 };
+
+function newDeck() {
+  const d = [];
+  for (const s of SUITS) for (const r of RANKS) d.push({suit:s, rank:r, code: r + s});
+  // shuffle
+  for (let i = d.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [d[i], d[j]] = [d[j], d[i]];
+  }
+  return d;
+}
+
+function seatCount() {
+  return table.players.length;
+}
+
+function broadcastTable() {
+  // send table state to all players (omit hole cards except to owner)
+  const safePlayers = table.players.map(p => {
+    return {
+      seat: p.seat,
+      username: p.username,
+      chips: p.chips,
+      folded: p.folded,
+      allIn: p.allIn,
+      currentBet: p.currentBet,
+      contributed: p.contributed,
+      socketId: p.socketId ? p.socketId : null
+    };
+  });
+  io.to('main').emit('tableState', {
+    players: safePlayers,
+    community: table.community,
+    pot: computeTotalPot(),
+    phase: table.phase,
+    dealerIndex: table.dealerIndex,
+    currentTurnSeat: table.currentTurnSeat,
+    currentBet: table.currentBet,
+    lastRaise: table.lastRaise
+  });
+  // send hole cards privately
+  table.players.forEach(p => {
+    if (p.socketId && p.hole) {
+      io.to(p.socketId).emit('yourHole', { hole: p.hole });
+    }
+  });
+}
+
+function findPlayerBySocket(socketId) {
+  return table.players.find(p => p.socketId === socketId);
+}
+
+function findPlayerBySeat(seat) {
+  return table.players.find(p => p.seat === seat);
+}
+
+function computeTotalPot() {
+  return table.players.reduce((s,p) => s + (p.contributed || 0), 0);
+}
+
+// Betting utilities
+function resetForNewHand() {
+  table.deck = newDeck();
+  table.community = [];
+  table.phase = 'preflop';
+  table.potArray = [];
+  table.currentBet = 0;
+  table.lastRaise = BIG_BLIND;
+  table.players.forEach(p => {
+    p.hole = [];
+    p.contributed = 0;
+    p.currentBet = 0;
+    p.folded = false;
+    p.allIn = false;
+  });
+}
+
+function advanceDealer() {
+  if (table.players.length === 0) return;
+  table.dealerIndex = (table.dealerIndex + 1) % table.players.length;
+}
+
+// return next active seat index after seat (wrap)
+function nextActiveSeatAfter(seat) {
+  if (table.players.length === 0) return null;
+  let idx = table.players.findIndex(p => p.seat === seat);
+  if (idx === -1) return null;
+  for (let i = 1; i <= table.players.length; i++) {
+    const p = table.players[(idx + i) % table.players.length];
+    if (!p.folded && !p.allIn && p.chips > 0) return p.seat;
+  }
+  return null;
+}
+
+// Find next seat that still must act (has not matched currentBet and not folded/allIn)
+function nextToActAfter(seat) {
+  if (table.players.length === 0) return null;
+  let idx = table.players.findIndex(p => p.seat === seat);
+  if (idx === -1) return null;
+  for (let i = 1; i <= table.players.length; i++) {
+    const p = table.players[(idx + i) % table.players.length];
+    if (!p.folded && !p.allIn && (p.currentBet < table.currentBet)) return p.seat;
+  }
+  return null;
+}
+
+// Collect blinds and post them
+function postBlinds() {
+  if (table.players.length < 2) return;
+  // small blind is next seat after dealer, big blind next after that
+  const dealerIdx = table.players.findIndex(p => p.seat === table.dealerIndex);
+  const small = table.players[(dealerIdx + 1) % table.players.length];
+  const big = table.players[(dealerIdx + 2) % table.players.length];
+  table.smallBlindIndex = small.seat;
+  table.bigBlindIndex = big.seat;
+
+  // deduct blinds
+  const smallAmount = Math.min(SMALL_BLIND, small.chips);
+  small.chips -= smallAmount;
+  small.contributed = (small.contributed || 0) + smallAmount;
+  small.currentBet = smallAmount;
+  if (small.chips === 0) small.allIn = true;
+
+  const bigAmount = Math.min(BIG_BLIND, big.chips);
+  big.chips -= bigAmount;
+  big.contributed = (big.contributed || 0) + bigAmount;
+  big.currentBet = bigAmount;
+  if (big.chips === 0) big.allIn = true;
+
+  table.currentBet = Math.max(smallAmount, bigAmount);
+  table.lastRaise = BIG_BLIND;
+}
+
+// Deal hole cards
+function dealHoleCards() {
+  for (let i = 0; i < 2; i++) {
+    table.players.forEach(p => {
+      if (!p.hole) p.hole = [];
+      p.hole.push(table.deck.pop());
+    });
+  }
+}
+
+// Deal community card(s)
+function dealFlopTurnRiver(phase) {
+  if (phase === 'flop') {
+    // burn one
+    table.deck.pop();
+    table.community.push(table.deck.pop(), table.deck.pop(), table.deck.pop());
+  } else if (phase === 'turn' || phase === 'river') {
+    table.deck.pop();
+    table.community.push(table.deck.pop());
+  }
+}
+
+// Compute side pots: return array of pots {amount, eligibleSeats}
+// Algorithm: use contributions
+function buildSidePots() {
+  const contribs = table.players.map(p => ({ seat: p.seat, c: p.contributed || 0, folded: p.folded }));
+  const pots = [];
+  let remaining = contribs.filter(x => x.c > 0);
+  while (remaining.length > 0) {
+    remaining.sort((a,b)=>a.c - b.c);
+    const min = remaining[0].c;
+    const contributors = remaining.length;
+    const potAmount = min * contributors;
+    const eligibleSeats = remaining.map(x => x.seat); // all who have at least this min
+    pots.push({ amount: potAmount, eligibleSeats });
+    // subtract
+    remaining = remaining.map(x => ({ seat: x.seat, c: x.c - min })).filter(x=>x.c>0);
+  }
+  return pots;
+}
+
+// Hand evaluation: evaluate best 5-card hand out of up to 7 cards
+// We'll compute score arrays [category, t1, t2, t3, t4, t5] where higher is better
+function rankFive(cards) {
+  // cards: array of 5 card objects {rank, suit}
+  // compute counts
+  const ranks = cards.map(c => RANK_VALUE[c.rank]).sort((a,b)=>b-a);
+  const suits = cards.map(c => c.suit);
+  // flush?
+  const flush = suits.every(s => s === suits[0]);
+  // straight?
+  let uniqueRanks = [...new Set(ranks)].sort((a,b)=>b-a);
+  // handle wheel (A-2-3-4-5)
+  let isStraight = false;
+  let topStraight = 0;
+  if (uniqueRanks.length >= 5) {
+    // check normal
+    for (let i=0;i<=uniqueRanks.length-5;i++){
+      let ok = true;
+      for (let j=0;j<4;j++){
+        if (uniqueRanks[i+j] - uniqueRanks[i+j+1] !== 1) { ok=false; break; }
+      }
+      if (ok) { isStraight = true; topStraight = uniqueRanks[i]; break; }
+    }
+  }
+  // check wheel explicitly
+  const ranksSet = new Set(ranks);
+  if (!isStraight && ranksSet.has(14) && ranksSet.has(5) && ranksSet.has(4) && ranksSet.has(3) && ranksSet.has(2)) {
+    isStraight = true; topStraight = 5;
+  }
+  // counts
+  const countMap = {};
+  for (const r of ranks) countMap[r] = (countMap[r]||0) + 1;
+  const counts = Object.entries(countMap).map(([rk,ct]) => ({rk:parseInt(rk), ct})).sort((a,b) => {
+    if (b.ct !== a.ct) return b.ct - a.ct;
+    return b.rk - a.rk;
+  });
+  // determine category and tiebreakers
+  // categories: 8 straight flush,7 four,6 full house,5 flush,4 straight,3 three,2 two pair,1 pair,0 high
+  if (flush && isStraight) {
+    return [8, topStraight, ...ranks];
+  }
+  if (counts[0].ct === 4) {
+    const quad = counts[0].rk;
+    const kicker = counts.slice(1).map(x=>x.rk)[0];
+    return [7, quad, kicker];
+  }
+  if (counts[0].ct === 3 && counts[1] && counts[1].ct >= 2) {
+    return [6, counts[0].rk, counts[1].rk];
+  }
+  if (flush) {
+    return [5, ...ranks];
+  }
+  if (isStraight) {
+    return [4, topStraight, ...ranks];
+  }
+  if (counts[0].ct === 3) {
+    // trips
+    const kickers = counts.slice(1).map(x=>x.rk).sort((a,b)=>b-a);
+    return [3, counts[0].rk, ...kickers];
+  }
+  if (counts[0].ct === 2 && counts[1] && counts[1].ct === 2) {
+    // two pair
+    const highPair = counts[0].rk;
+    const lowPair = counts[1].rk;
+    const kicker = counts.slice(2).map(x=>x.rk)[0];
+    return [2, highPair, lowPair, kicker];
+  }
+  if (counts[0].ct === 2) {
+    const pair = counts[0].rk;
+    const kickers = counts.slice(1).map(x=>x.rk).sort((a,b)=>b-a);
+    return [1, pair, ...kickers];
+  }
+  // high card
+  return [0, ...ranks];
+}
+
+// Given up to 7 cards, return best score
+function bestHandScore(cards) {
+  const n = cards.length;
+  let best = null;
+  // choose 5 combinations
+  for (let a=0; a<n-4; a++) for (let b=a+1; b<n-3; b++)
+  for (let c=b+1; c<n-2; c++) for (let d=c+1; d<n-1; d++)
+  for (let e=d+1; e<n; e++) {
+    const five = [cards[a],cards[b],cards[c],cards[d],cards[e]];
+    const sc = rankFive(five);
+    if (!best || compareScores(sc, best) > 0) best = sc;
+  }
+  return best;
+}
+
+function compareScores(a, b) {
+  for (let i=0;i<Math.max(a.length, b.length); i++) {
+    const av = a[i] || 0;
+    const bv = b[i] || 0;
+    if (av > bv) return 1;
+    if (av < bv) return -1;
+  }
+  return 0;
+}
+
+// ---- Core game flow ----
+
+function canStartGame() {
+  return table.players.filter(p => p.chips > 0 || p.allIn).length >= table.minPlayersToStart;
+}
+
+function seatIndexToPositionIndex(seat) {
+  return table.players.findIndex(p => p.seat === seat);
+}
+
+function startHand() {
+  if (!canStartGame()) {
+    io.to('main').emit('message', 'Not enough active players to start.');
+    return;
+  }
+  // rotate dealer if >0 players
+  if (table.players.length > 0) {
+    table.dealerIndex = (table.dealerIndex + 1) % table.players.length;
+  } else table.dealerIndex = 0;
+
+  resetForNewHand();
+  postBlinds();
+  dealHoleCards();
+
+  // set initial turn to player after big blind
+  const dealerIdx = table.players.findIndex(p => p.seat === table.dealerIndex);
+  const startIdx = (dealerIdx + 3) % table.players.length; // first to act preflop is seat after big blind (if using full ring) but we'll scan to find first active
+  // find first active who is not folded/allIn
+  let idx = (dealerIdx + 3) % table.players.length;
+  for (let i=0;i<table.players.length;i++) {
+    const p = table.players[idx];
+    if (!p.folded && !p.allIn && p.chips > 0) {
+      table.currentTurnSeat = p.seat;
+      break;
+    }
+    idx = (idx + 1) % table.players.length;
+  }
+  table.phase = 'preflop';
+  table.currentBet = Math.max(...table.players.map(p=>p.currentBet || 0));
+  io.to('main').emit('message', 'New hand started. Blinds posted.');
+  broadcastTable();
+  promptCurrentPlayer();
+}
+
+function promptCurrentPlayer() {
+  const seat = table.currentTurnSeat;
+  if (seat === null || seat === undefined) {
+    // advance phase if no one to act
+    advancePhase();
+    return;
+  }
+  const player = findPlayerBySeat(seat);
+  if (!player) { advanceToNext(); return; }
+  if (player.socketId) {
+    io.to(player.socketId).emit('yourTurn', {
+      seat: player.seat,
+      currentBet: table.currentBet,
+      yourBet: player.currentBet || 0,
+      minRaise: Math.max(table.lastRaise, BIG_BLIND),
+      chips: player.chips
+    });
+  } else {
+    // AI action
+    setTimeout(()=> aiAct(player), 800);
+  }
+}
+
+// Move turn to next seat who needs to act
+function advanceToNext() {
+  // Find next seat index circularly that needs to act (not folded, not allIn, and currentBet < table.currentBet)
+  let currentIdx = table.players.findIndex(p => p.seat === table.currentTurnSeat);
+  if (currentIdx === -1) {
+    // pick first
+    for (let p of table.players) {
+      if (!p.folded && !p.allIn && p.chips > 0) { table.currentTurnSeat = p.seat; promptCurrentPlayer(); return; }
+    }
+    advancePhase();
+    return;
+  }
+  // Search for next
+  let found = false;
+  for (let i=1;i<=table.players.length;i++) {
+    const idx = (currentIdx + i) % table.players.length;
+    const p = table.players[idx];
+    if (!p.folded && !p.allIn && (p.currentBet < table.currentBet) && p.chips > 0) {
+      table.currentTurnSeat = p.seat;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    // everyone matched or all-in: advance phase
+    table.currentTurnSeat = null;
+    advancePhase();
+  } else {
+    promptCurrentPlayer();
+  }
+}
+
+function playerActionBySocket(socketId, action, amount) {
+  const player = findPlayerBySocket(socketId);
+  if (!player) return;
+  if (player.folded || player.allIn) return;
+  action = action || 'check';
+  if (action === 'fold') {
+    player.folded = true;
+    io.to('main').emit('message', `${player.username} folds`);
+  } else if (action === 'check') {
+    // only allowed if player.currentBet === table.currentBet
+    if ((player.currentBet || 0) === table.currentBet) {
+      io.to('main').emit('message', `${player.username} checks`);
+    } else {
+      // treat as call if possible
+      const toCall = table.currentBet - (player.currentBet || 0);
+      const callAmount = Math.min(toCall, player.chips);
+      player.chips -= callAmount;
+      player.contributed += callAmount;
+      player.currentBet = (player.currentBet || 0) + callAmount;
+      if (player.chips === 0) player.allIn = true;
+      io.to('main').emit('message', `${player.username} calls ${callAmount}`);
+    }
+  } else if (action === 'call') {
+    const toCall = table.currentBet - (player.currentBet || 0);
+    const callAmount = Math.min(toCall, player.chips);
+    player.chips -= callAmount;
+    player.contributed += callAmount;
+    player.currentBet = (player.currentBet || 0) + callAmount;
+    if (player.chips === 0) player.allIn = true;
+    io.to('main').emit('message', `${player.username} calls ${callAmount}`);
+  } else if (action === 'bet' || action === 'raise') {
+    amount = Math.floor(amount || 0);
+    if (amount <= 0) return;
+    const minRaise = Math.max(table.lastRaise, BIG_BLIND);
+    const effectiveToCall = table.currentBet - (player.currentBet || 0);
+    // total amount player will put = effectiveToCall + raiseAmount
+    const raiseAmount = amount;
+    // enforce minimal raise: raiseAmount >= minRaise
+    if (raiseAmount < minRaise && (player.chips > effectiveToCall)) {
+      // if it's all-in for smaller than minRaise, allow but don't reopen betting (handled implicitly)
+      // We'll allow under-raise all-in
+    }
+    const totalPut = Math.min(player.chips + (player.currentBet || 0), (player.currentBet || 0) + effectiveToCall + raiseAmount);
+    const putNow = totalPut - (player.currentBet || 0);
+    const actualPut = Math.min(putNow, player.chips);
+    player.chips -= actualPut;
+    player.contributed += actualPut;
+    player.currentBet = (player.currentBet || 0) + actualPut;
+    if (actualPut + (player.currentBet - actualPut) > table.currentBet) {
+      table.lastRaise = actualPut - effectiveToCall;
+      table.currentBet = player.currentBet;
+    }
+    if (player.chips === 0) player.allIn = true;
+    io.to('main').emit('message', `${player.username} ${action}s ${actualPut}`);
+  } else if (action === 'allin') {
+    const put = player.chips;
+    player.chips = 0;
+    player.contributed += put;
+    player.currentBet = (player.currentBet || 0) + put;
+    player.allIn = true;
+    if (player.currentBet > table.currentBet) {
+      table.lastRaise = player.currentBet - table.currentBet;
+      table.currentBet = player.currentBet;
+    }
+    io.to('main').emit('message', `${player.username} goes all-in for ${player.currentBet}`);
+  }
+  broadcastTable();
+  // move to next
+  advanceToNext();
+}
+
+// Phase advancement
+function advancePhase() {
+  // Reset current bets for next round (players' currentBet reset to 0; their contributed remains for pot calculation)
+  // But first, determine if hand should go directly to showdown (only one active non-folded player)
+  const activePlayers = table.players.filter(p => !p.folded);
+  if (activePlayers.length === 1) {
+    // award pot to the only active player
+    const winner = activePlayers[0];
+    const total = computeTotalPot();
+    winner.chips += total;
+    io.to('main').emit('message', `${winner.username} wins the pot of ${total} chips!`);
+    endHandCleanup();
+    return;
+  }
+
+  if (table.phase === 'preflop') {
+    dealFlopTurnRiver('flop');
+    table.phase = 'flop';
+  } else if (table.phase === 'flop') {
+    dealFlopTurnRiver('turn');
+    table.phase = 'turn';
+  } else if (table.phase === 'turn') {
+    dealFlopTurnRiver('river');
+    table.phase = 'river';
+  } else if (table.phase === 'river') {
+    // showdown
+    table.phase = 'showdown';
+    handleShowdown();
+    return;
+  }
+  // reset per-round currentBet for players but keep their contributed totals
+  table.players.forEach(p => {
+    p.currentBet = 0;
+  });
+  // set table.currentBet = 0 and choose first to act: player left of dealer (after dealer)
+  table.currentBet = 0;
+  table.lastRaise = BIG_BLIND;
+  // first actor is seat after dealer
+  const dealerIdx = table.players.findIndex(p => p.seat === table.dealerIndex);
+  let idx = (dealerIdx + 1) % table.players.length;
+  // find first not folded and not all-in
+  for (let i=0;i<table.players.length;i++) {
+    const p = table.players[idx];
+    if (!p.folded && !p.allIn && (p.chips > 0)) { table.currentTurnSeat = p.seat; break; }
+    idx = (idx + 1) % table.players.length;
+  }
+  broadcastTable();
+  promptCurrentPlayer();
+}
+
+function endHandCleanup() {
+  // persist chips to DB for socket players
+  table.players.forEach(p => {
+    if (p.userId) {
+      db.run(`UPDATE users SET chips = ? WHERE id = ?`, [p.chips, p.userId]);
+    }
+  });
+  // rotate dealer and prepare new hand if enough players
+  advanceDealer();
+  // reset some fields
+  table.players.forEach(p => {
+    p.hole = [];
+    p.currentBet = 0;
+    p.contributed = 0;
+    p.folded = false;
+    p.allIn = false;
+  });
+  table.phase = 'waiting';
+  table.currentTurnSeat = null;
+  broadcastTable();
+  io.to('main').emit('message', 'Hand finished. Ready for next hand.');
+}
+
+// Showdown: evaluate winners, handle side pots
+function handleShowdown() {
+  // Build side pots
+  const pots = buildSidePots();
+  // For each pot, find eligible players (eligibleSeats intersects non-folded players)
+  // For each pot, among eligible players (not folded), evaluate best hand and award
+  const results = [];
+  pots.forEach(pot => {
+    const eligible = table.players.filter(x => pot.eligibleSeats.includes(x.seat) && !x.folded);
+    if (eligible.length === 0) return;
+    // evaluate each eligible player's best hand (hole + community)
+    let best = null;
+    let winners = [];
+    eligible.forEach(pl => {
+      const cards = [...pl.hole, ...table.community];
+      const score = bestHandScore(cards);
+      if (!best || compareScores(score, best.score) > 0) {
+        best = { player: pl, score };
+        winners = [pl];
+      } else if (compareScores(score, best.score) === 0) {
+        winners.push(pl);
+      }
+    });
+    // split pot among winners
+    const share = Math.floor(pot.amount / winners.length);
+    winners.forEach(w => {
+      w.chips += share;
+    });
+    results.push({ pot: pot.amount, winners: winners.map(x=>x.username), share });
+  });
+  // send showdown results and reveal hole cards
+  const show = {
+    community: table.community,
+    players: table.players.map(p => ({ username: p.username, hole: p.hole, chips: p.chips, folded: p.folded })),
+    results
+  };
+  io.to('main').emit('showdown', show);
+  endHandCleanup();
+}
+
+// Fill with AI players if seats available
+function fillAI() {
+  while (table.players.length < MAX_PLAYERS) {
+    const seat = table.players.length;
+    table.players.push({
+      socketId: null,
+      userId: null,
+      username: 'AI_' + (seat+1),
+      chips: STARTING_CHIPS,
+      seat,
+      hole: [],
+      contributed: 0,
+      currentBet: 0,
+      folded: false,
+      allIn: false,
+      isAI: true
+    });
+  }
+}
+
+// Simple AI action: very naive heuristics
+function aiAct(aiPlayer) {
+  // Basic: if currentBet == ai.currentBet => check or bet small
+  if (aiPlayer.folded || aiPlayer.allIn) { advanceToNext(); return; }
+  const toCall = table.currentBet - (aiPlayer.currentBet || 0);
+  // preflop: use pair or high card logic
+  const holeValues = aiPlayer.hole.map(c => RANK_VALUE[c.rank]).sort((a,b)=>b-a);
+  const high = holeValues[0] || 0;
+  const low = holeValues[1] || 0;
+  const pair = high === low;
+  let action = 'call';
+  if (toCall === 0) {
+    // check or bet small
+    if (pair || high >= 11) {
+      action = 'raise';
+      const amount = Math.min(aiPlayer.chips, Math.max(BIG_BLIND, Math.floor(aiPlayer.chips * 0.1)));
+      playerActionBySocket(aiPlayer.socketId, 'raise', amount);
+      return;
+    } else {
+      playerActionBySocket(aiPlayer.socketId, 'check');
+      return;
+    }
+  } else {
+    // if pair or high card, call; otherwise fold with some probability
+    if (pair || high >= 11 || toCall <= Math.floor(aiPlayer.chips * 0.1)) {
+      playerActionBySocket(aiPlayer.socketId, 'call');
+      return;
+    } else {
+      // fold sometimes
+      if (Math.random() < 0.5) { playerActionBySocket(aiPlayer.socketId, 'fold'); return; }
+      else { playerActionBySocket(aiPlayer.socketId, 'call'); return; }
+    }
+  }
+}
+
+// Socket.IO connection handling
+io.on('connection', (socket) => {
+  console.log('connect', socket.id);
+  socket.join('main');
+
+  socket.emit('message', 'Connected to Calculator Poker server.');
+
+  // Allow client to attach its JWT token on connection for identification
+  socket.on('identify', async (data) => {
+    // data: { token }
+    const token = data && data.token;
+    if (!token) return;
+    try {
+      const payload = jwt.verify(token, JWT_SECRET);
+      const userId = payload.id;
+      // fetch user chips
+      db.get(`SELECT * FROM users WHERE id = ?`, [userId], (err, row) => {
+        if (row) {
+          // add player to table if not already there
+          const exists = table.players.find(p => p.userId === row.id);
+          if (!exists) {
+            const seat = table.players.length;
+            table.players.push({
+              socketId: socket.id,
+              userId: row.id,
+              username: row.username,
+              chips: row.chips,
+              seat,
+              hole: [],
+              contributed: 0,
+              currentBet: 0,
+              folded: false,
+              allIn: false,
+              isAI: false
+            });
+            socket.emit('identified', { success: true, username: row.username, chips: row.chips });
+            io.to('main').emit('message', `${row.username} joined the table.`);
+            broadcastTable();
+          } else {
+            // reconnect: update socketId
+            exists.socketId = socket.id;
+            exists.username = row.username;
+            exists.chips = row.chips;
+            io.to('main').emit('message', `${row.username} reconnected.`);
+            broadcastTable();
+          }
+        } else {
+          socket.emit('identified', { success: false });
+        }
+      });
+    } catch (e) {
+      // invalid token
+      socket.emit('identified', { success: false });
+    }
+  });
+
+  socket.on('joinAsGuest', () => {
+    // Join as guest (no persistent chips)
+    const seat = table.players.length;
+    table.players.push({
+      socketId: socket.id,
+      userId: null,
+      username: 'Guest_' + seat,
+      chips: STARTING_CHIPS,
+      seat,
+      hole: [],
+      contributed: 0,
+      currentBet: 0,
+      folded: false,
+      allIn: false,
+      isAI: false
+    });
+    broadcastTable();
+    io.to('main').emit('message', `Guest_${seat} joined.`);
+  });
+
+  socket.on('startHand', () => {
+    if (table.phase !== 'waiting') {
+      socket.emit('message', 'Hand already in progress.');
+      return;
+    }
+    // add AI players to fill seats up to MAX_PLAYERS
+    fillAI();
+    startHand();
+  });
+
+  socket.on('action', (data) => {
+    // data: { action: 'fold'|'call'|'check'|'raise'|'bet'|'allin', amount }
+    playerActionBySocket(socket.id, data.action, data.amount);
+  });
+
+  socket.on('sitOut', () => {
+    const p = findPlayerBySocket(socket.id);
+    if (p) {
+      p.sitOut = true;
+      io.to('main').emit('message', `${p.username} is sitting out.`);
+      broadcastTable();
+    }
+  });
+
+  socket.on('disconnect', () => {
+    console.log('disconnect', socket.id);
+    // mark player's socket as null (so their seat persists but they're offline)
+    const p = findPlayerBySocket(socket.id);
+    if (p) {
+      p.socketId = null;
+      io.to('main').emit('message', `${p.username} disconnected.`);
+      broadcastTable();
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});
+JS
+
+# client/index.html
+cat > client/index.html << 'HTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Calculator Poker</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <h1>Calculator Poker</h1>
+
+    <div id="auth">
+      <input id="username" placeholder="Username" />
+      <input id="password" type="password" placeholder="Password" />
+      <button id="registerBtn">Register</button>
+      <button id="loginBtn">Login</button>
+      <button id="guestBtn">Join as Guest</button>
+    </div>
+
+    <div id="lobby" style="display:none;">
+      <p id="welcome"></p>
+      <div id="tableArea">
+        <div id="players"></div>
+        <div id="community"></div>
+        <div id="pot">Pot: 0</div>
+      </div>
+
+      <div id="actions">
+        <button id="startHandBtn">Start Hand (fills with AI)</button>
+        <button id="foldBtn">Fold</button>
+        <button id="checkBtn">Check</button>
+        <button id="callBtn">Call</button>
+        <input id="raiseAmt" type="number" min="1" placeholder="raise amount" />
+        <button id="raiseBtn">Raise</button>
+        <button id="allinBtn">All-in</button>
+      </div>
+
+      <div id="messages"></div>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
+HTML
+
+# client/style.css
+cat > client/style.css << 'CSS'
+body { background: #2e7d32; color: #fff; font-family: Arial, sans-serif; display:flex; justify-content:center; }
+#app { width: 900px; margin-top: 20px; }
+#players { display:flex; gap:10px; margin-bottom:10px; flex-wrap:wrap; }
+.playerCard { background: rgba(0,0,0,0.25); padding:8px; border-radius:6px; width:140px; }
+#community { display:flex; gap:6px; margin-bottom:10px; }
+.card { background: #fff; color:#000; padding:8px 10px; border-radius:6px; min-width:40px; display:inline-block; text-align:center; }
+#actions { margin-top:10px; }
+#messages { margin-top:12px; background: rgba(0,0,0,0.2); padding:10px; max-height:200px; overflow:auto; border-radius:6px;}
+input, button { padding:6px; margin-right:6px; }
+CSS
+
+# client/script.js (frontend logic)
+cat > client/script.js << 'JS'
+const socket = io();
+
+const el = {
+  username: () => document.getElementById('username'),
+  password: () => document.getElementById('password'),
+  registerBtn: () => document.getElementById('registerBtn'),
+  loginBtn: () => document.getElementById('loginBtn'),
+  guestBtn: () => document.getElementById('guestBtn'),
+  authArea: () => document.getElementById('auth'),
+  lobby: () => document.getElementById('lobby'),
+  welcome: () => document.getElementById('welcome'),
+  players: () => document.getElementById('players'),
+  community: () => document.getElementById('community'),
+  pot: () => document.getElementById('pot'),
+  messages: () => document.getElementById('messages'),
+  startHandBtn: () => document.getElementById('startHandBtn'),
+  foldBtn: () => document.getElementById('foldBtn'),
+  checkBtn: () => document.getElementById('checkBtn'),
+  callBtn: () => document.getElementById('callBtn'),
+  raiseBtn: () => document.getElementById('raiseBtn'),
+  raiseAmt: () => document.getElementById('raiseAmt'),
+  allinBtn: () => document.getElementById('allinBtn')
+};
+
+let token = null;
+let myUsername = null;
+let myChips = 0;
+let myHole = [];
+
+// Auth handlers
+el.registerBtn().onclick = async () => {
+  const username = el.username().value.trim();
+  const password = el.password().value;
+  if (!username || !password) return alert('Enter username & password');
+  const res = await fetch('/register', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username,password})});
+  const data = await res.json();
+  if (data.success) { alert('Registered! Please login.'); } else alert(data.error || 'Error');
+};
+
+el.loginBtn().onclick = async () => {
+  const username = el.username().value.trim();
+  const password = el.password().value;
+  if (!username || !password) return alert('Enter username & password');
+  const res = await fetch('/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({username,password})});
+  const data = await res.json();
+  if (data.token) {
+    token = data.token;
+    myUsername = data.username;
+    myChips = data.chips;
+    el.authArea().style.display = 'none';
+    el.lobby().style.display = 'block';
+    el.welcome().innerText = `Welcome, ${myUsername}! Chips: ${myChips}`;
+    // identify to socket
+    socket.emit('identify', { token });
+  } else {
+    alert(data.error || 'Login failed');
+  }
+};
+
+el.guestBtn().onclick = async () => {
+  el.authArea().style.display = 'none';
+  el.lobby().style.display = 'block';
+  myUsername = 'Guest';
+  el.welcome().innerText = `Joined as Guest`;
+  socket.emit('joinAsGuest');
+};
+
+// Socket events
+socket.on('message', msg => {
+  appendMessage(msg);
+});
+
+socket.on('identified', data => {
+  if (data && data.success) {
+    appendMessage('Identification successful.');
+  } else appendMessage('Identification failed.');
+});
+
+socket.on('tableState', state => {
+  renderTable(state);
+  el.pot().innerText = 'Pot: ' + state.pot;
+});
+
+socket.on('yourHole', data => {
+  myHole = data.hole || [];
+  renderMyHole();
+});
+
+socket.on('yourTurn', data => {
+  appendMessage("Your turn. Current bet: " + data.currentBet + ", yourBet: " + data.yourBet + ", minRaise: " + data.minRaise);
+  // optionally highlight UI
+});
+
+socket.on('showdown', data => {
+  appendMessage('Showdown!');
+  renderShowdown(data);
+});
+
+// UI actions
+el.startHandBtn().onclick = () => { socket.emit('startHand'); };
+el.foldBtn().onclick = () => { socket.emit('action', {action:'fold'}); };
+el.checkBtn().onclick = () => { socket.emit('action', {action:'check'}); };
+el.callBtn().onclick = () => { socket.emit('action', {action:'call'}); };
+el.raiseBtn().onclick = () => {
+  const amt = parseInt(el.raiseAmt().value) || 0;
+  if (amt <= 0) return alert('Enter raise amount');
+  socket.emit('action', {action:'raise', amount: amt});
+};
+el.allinBtn().onclick = () => { socket.emit('action', {action:'allin'}); };
+
+// helpers
+function appendMessage(m) {
+  const p = document.createElement('div');
+  p.innerText = m;
+  el.messages().appendChild(p);
+  el.messages().scrollTop = el.messages().scrollHeight;
+}
+
+function renderTable(state) {
+  // players
+  el.players().innerHTML = '';
+  state.players.forEach(p => {
+    const div = document.createElement('div');
+    div.className = 'playerCard';
+    div.innerHTML = `<strong>${p.username}</strong>
+      <div>Chips: ${p.chips}</div>
+      <div>Bet: ${p.currentBet || 0}</div>
+      <div>${p.folded ? 'Folded' : (p.allIn ? 'All-in' : '')}</div>`;
+    el.players().appendChild(div);
+  });
+  // community
+  el.community().innerHTML = '';
+  (state.community || []).forEach(c => {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerText = c.rank + c.suit;
+    el.community().appendChild(card);
+  });
+  el.pot().innerText = 'Pot: ' + state.pot;
+}
+
+function renderMyHole() {
+  // display hole cards in messages area
+  appendMessage('Your hole: ' + (myHole.map(h => h.rank + h.suit).join(' ')));
+}
+
+function renderShowdown(data) {
+  appendMessage('Community: ' + data.community.map(c=>c.rank+c.suit).join(' '));
+  data.players.forEach(p => {
+    appendMessage(`${p.username}: ${p.hole.map(h=>h.rank+h.suit).join(' ')}  (chips: ${p.chips})`);
+  });
+  data.results.forEach(r => {
+    appendMessage(`Pot ${r.pot} -> winners: ${r.winners.join(', ')} split: ${r.share}`);
+  });
+}
+
+appendMessage('Ready. Please register/login or join as guest.');
+JS
+
+# Go up one level and zip
+cd ..
+zip -r Calculator.zip Calculator
+
+echo "✅ Calculator.zip created in $(pwd)/Calculator.zip"
